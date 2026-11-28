@@ -60,6 +60,13 @@ typedef void*           (*fn_object_unbox)(Il2CppObject*);
 typedef uint32_t        (*fn_method_get_flags)(MethodInfo*, uint32_t*);
 typedef Il2CppObject*   (*fn_thread_attach)(Il2CppDomain*);
 typedef const char*     (*fn_image_get_name)(Il2CppImage*);
+typedef const char*     (*fn_class_get_name)(Il2CppClass*);
+typedef Il2CppClass*    (*fn_object_get_class)(Il2CppObject*);
+typedef uint32_t        (*fn_field_get_flags)(Il2CppField*);
+typedef const char*     (*fn_field_get_name)(Il2CppField*);
+typedef size_t          (*fn_image_get_class_count)(const Il2CppImage*);
+typedef Il2CppClass*    (*fn_image_get_class)(const Il2CppImage*, size_t);
+typedef const void*     (*fn_method_get_return_type)(MethodInfo*);
 
 static fn_domain_get               g_domain_get = NULL;
 static fn_domain_get_assemblies    g_get_assemblies = NULL;
@@ -86,6 +93,13 @@ static fn_object_unbox             g_unbox = NULL;
 static fn_method_get_flags         g_method_flags = NULL;
 static fn_thread_attach            g_thread_attach = NULL;
 static fn_image_get_name           g_image_name = NULL;
+static fn_class_get_name           g_class_name = NULL;
+static fn_object_get_class         g_object_class = NULL;
+static fn_field_get_flags          g_field_flags = NULL;
+static fn_field_get_name           g_field_name = NULL;
+static fn_image_get_class_count    g_image_class_count = NULL;
+static fn_image_get_class          g_image_get_class = NULL;
+static fn_method_get_return_type   g_method_ret = NULL;
 
 static void* g_unity_base = NULL;
 static NSString* g_doc = nil;
@@ -159,6 +173,13 @@ static BOOL BindIl2Cpp(void) {
     g_method_flags      = (fn_method_get_flags)dlsym(RTLD_DEFAULT, "il2cpp_method_get_flags");
     g_thread_attach     = (fn_thread_attach)dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
     g_image_name        = (fn_image_get_name)dlsym(RTLD_DEFAULT, "il2cpp_image_get_name");
+    g_class_name        = (fn_class_get_name)dlsym(RTLD_DEFAULT, "il2cpp_class_get_name");
+    g_object_class      = (fn_object_get_class)dlsym(RTLD_DEFAULT, "il2cpp_object_get_class");
+    g_field_flags       = (fn_field_get_flags)dlsym(RTLD_DEFAULT, "il2cpp_field_get_flags");
+    g_field_name        = (fn_field_get_name)dlsym(RTLD_DEFAULT, "il2cpp_field_get_name");
+    g_image_class_count = (fn_image_get_class_count)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
+    g_image_get_class   = (fn_image_get_class)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
+    g_method_ret        = (fn_method_get_return_type)dlsym(RTLD_DEFAULT, "il2cpp_method_get_return_type");
     BOOL ok = g_domain_get && g_get_assemblies && g_get_image &&
               g_class_from_name && g_get_method && g_invoke;
     GMLog(@"il2cpp_* 绑定: %@  (domain_get=%p invoke=%p string_new=%p)",
@@ -217,7 +238,7 @@ static Il2CppObject* FindInstanceBasic(Il2CppClass* k) {
             Il2CppObject* exc = NULL;
             Il2CppObject* inst = g_invoke(m, NULL, NULL, &exc);
             if (!exc && inst) {
-                GMLog(@"单例 %s() -> %p", getters[i], inst);
+                GMLog(@"单例 %s.%s() -> %p", g_class_name ? g_class_name(k) : "?", getters[i], inst);
                 return inst;
             }
         }
@@ -239,7 +260,8 @@ static Il2CppObject* FindInstanceBasic(Il2CppClass* k) {
    很多游戏的 XxxManager 不是单例，而是挂在 BackendManager.Instance 的字段上。 */
 static Il2CppObject* FindInstanceViaHost(Il2CppClass* target) {
     if (!target || !g_class_from_type || !g_field_type || !g_field_get || !g_class_get_fields) return NULL;
-    static const char* hosts[] = {"BackendManager", "GameManager", "ActivityDatabaseSystem", "BackendDatabase", NULL};
+    static const char* hosts[] = {"BackendManager", "GameManager", "ActivityDatabaseSystem",
+                                  "BackendDatabase", "BackendGameCharacterDataManager", NULL};
     static Il2CppClass* hostCache[8] = {NULL};
     for (int h = 0; hosts[h] && h < 8; h++) {
         if (!hostCache[h]) hostCache[h] = FindClass(hosts[h]);
@@ -270,6 +292,96 @@ static Il2CppObject* FindInstance(Il2CppClass* k) {
     Il2CppObject* o = FindInstanceBasic(k);
     if (o) return o;
     return FindInstanceViaHost(k);
+}
+
+/* 最后一条路：遍历全部 image 的全部类，找「静态字段的类型正好是目标类」。
+   有些管理器（BackendDatabase 就是）没有 get_Instance，实例挂在别的类的静态字段里，
+   上面两条常规路都摸不到。这里只做静态字段，成本一次性、可接受。 */
+static Il2CppObject* GMScanStaticFieldInstance(Il2CppClass* target) {
+    if (!target || !g_domain_get || !g_get_assemblies || !g_get_image ||
+        !g_image_class_count || !g_image_get_class || !g_class_get_fields) {
+        return NULL;
+    }
+    Il2CppDomain* dom = g_domain_get();
+    if (!dom) return NULL;
+
+    size_t acnt = 0;
+    const Il2CppAssembly** asms = g_get_assemblies(dom, &acnt);
+    int scanned = 0;
+    for (size_t i = 0; i < acnt; i++) {
+        Il2CppImage* img = g_get_image(asms[i]);
+        if (!img) continue;
+        size_t cc = g_image_class_count(img);
+        for (size_t c = 0; c < cc; c++) {
+            Il2CppClass* k = g_image_get_class(img, c);
+            if (!k || k == target) continue;
+            scanned++;
+            void* iter = NULL;
+            Il2CppField* f = NULL;
+            int n = 0;
+            while ((f = g_class_get_fields(k, &iter)) && n++ < 400) {
+                uint32_t flags = g_field_flags ? g_field_flags(f) : 0;
+                if ((flags & 0x0010u) == 0) continue;          /* 只要 static 字段 */
+                const void* ft = g_field_type ? g_field_type(f) : NULL;
+                Il2CppClass* fk = ft ? g_class_from_type(ft) : NULL;
+                if (!fk || fk != target) continue;
+                void* val = NULL;
+                g_static_get(f, &val);
+                if (!val) continue;
+                GMLog(@"静态字段 %s.%s 里找到了目标实例 %p",
+                      g_class_name ? g_class_name(k) : "?",
+                      g_field_name ? g_field_name(f) : "?", val);
+                return (Il2CppObject*)val;
+            }
+        }
+    }
+    GMLog(@"全类扫描结束：遍历 %d 个类，静态字段里没有 %p 的实例",
+          scanned, (void*)target);
+    return NULL;
+}
+
+/* 诊断用：把类里所有方法连同返回类型、参数类型打出来 */
+static void GMDumpMethods(const char* clsName) {
+    Il2CppClass* k = FindClass(clsName);
+    if (!k) { GMLog(@"方法表：类 %s 不存在", clsName); return; }
+    if (!g_class_get_methods || !g_method_get_name) return;
+    NSMutableString* s = [NSMutableString stringWithFormat:@"%s 方法表（返回类型 名字/参数）：\n", clsName];
+    void* iter = NULL;
+    MethodInfo* m = NULL;
+    int n = 0;
+    while ((m = g_class_get_methods(k, &iter)) && n++ < 300) {
+        const char* nm = g_method_get_name(m);
+        const void* rt = g_method_ret ? g_method_ret(m) : NULL;
+        char* rn = (rt && g_type_name) ? g_type_name(rt) : NULL;
+        uint32_t argc = g_param_count ? g_param_count(m) : 0;
+        [s appendFormat:@"  %s%s %s(", MethodIsStatic(m) ? "static " : "", rn ? rn : "?", nm ? nm : "?"];
+        for (uint32_t i = 0; i < argc; i++) {
+            char tn[160];
+            ParamTypeName(m, i, tn, sizeof(tn));
+            [s appendFormat:@"%s%s", i ? ", " : "", tn[0] ? tn : "?"];
+        }
+        [s appendString:@")\n"];
+    }
+    GMLog(@"%@", s);
+}
+
+/* 诊断用：把类里所有字段连同类型、是否 static 打出来 */
+static void GMDumpFields(const char* clsName) {
+    Il2CppClass* k = FindClass(clsName);
+    if (!k) { GMLog(@"字段表：类 %s 不存在", clsName); return; }
+    if (!g_class_get_fields) return;
+    NSMutableString* s = [NSMutableString stringWithFormat:@"%s 字段表：\n", clsName];
+    void* iter = NULL;
+    Il2CppField* f = NULL;
+    int n = 0;
+    while ((f = g_class_get_fields(k, &iter)) && n++ < 200) {
+        uint32_t flags = g_field_flags ? g_field_flags(f) : 0;
+        const void* ft = g_field_type ? g_field_type(f) : NULL;
+        char* tn = (ft && g_type_name) ? g_type_name(ft) : NULL;
+        [s appendFormat:@"  %s%s %s\n", (flags & 0x0010u) ? "static " : "",
+            tn ? tn : "?", g_field_name ? g_field_name(f) : "?"];
+    }
+    GMLog(@"%@", s);
 }
 
 /* 探测模式：把类里的方法名写日志，方便确认真实签名 */
@@ -864,7 +976,16 @@ static BOOL GMCallLocalCarUnlock(NSString* carCode) {
     BOOL isStatic = MethodIsStatic(m);
     Il2CppObject* inst = isStatic ? NULL : FindInstance(k);
     if (!isStatic && !inst) {
-        g_lastErr = @"SetCarUnlock 是实例方法，但拿不到 BackendDatabase 实例";
+        GMLog(@"常规途径拿不到 BackendDatabase 实例，开始全类扫描静态字段…");
+        inst = GMScanStaticFieldInstance(k);
+    }
+    if (!isStatic && !inst) {
+        GMDumpFields("BackendDatabase");
+        GMDumpFields("BackendManager");
+        GMDumpFields("BackendGameCharacterDataManager");
+        GMDumpMethods("BackendManager");
+        GMDumpMethods("BackendGameCharacterDataManager");
+        g_lastErr = @"拿不到 BackendDatabase 实例（日志里已 dump 字段表和方法表）";
         return NO;
     }
 
