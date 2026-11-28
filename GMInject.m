@@ -15,6 +15,7 @@
 #import <dlfcn.h>
 #import <limits.h>
 #import <mach-o/dyld.h>
+#import <objc/runtime.h>
 #import <pthread.h>
 #import <stdarg.h>
 #import <stdint.h>
@@ -1819,6 +1820,204 @@ static void GMCreateOverlay(void) {
     });
 }
 
+/* ================= boxlist 兑换价归零（网络层，免代理） =================
+   思路和 mitmproxy 完全一样，只是把改包搬到进程内的 NSURLSession：
+     · Unity 的 UnityWebRequest 在 iOS 上底层就是 NSURLSession；
+     · 拦截响应数据，把 exchangeMallInfo 里每条 "Price":"xxx" 改成 "Price":"0"。
+   只处理正文里出现 exchangeMallInfo 的响应，其它流量一个字节都不动；
+   不是 UTF-8 明文（比如 gzip 未解开）时直接原样放行，绝不破坏数据。 */
+static NSData* GMPatchBoxListData(NSData* data) {
+    if (data.length < 32) return data;
+    NSString* s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!s || [s rangeOfString:@"exchangeMallInfo"].location == NSNotFound) return data;
+
+    static NSRegularExpression* reStr = nil;
+    static NSRegularExpression* reNum = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        /* 兑换价两种写法都要覆盖：字符串 "Price":"1500"、数字 "Price":1500 */
+        reStr = [NSRegularExpression regularExpressionWithPattern:@"\"Price\"\\s*:\\s*\"[^\"]*\""
+                                                          options:0 error:nil];
+        reNum = [NSRegularExpression regularExpressionWithPattern:@"\"Price\"\\s*:\\s*-?[0-9]+(?:\\.[0-9]+)?"
+                                                          options:0 error:nil];
+    });
+    if (!reStr && !reNum) return data;
+
+    NSString* out = s;
+    NSUInteger n = 0;
+    if (reStr) {
+        n += [reStr numberOfMatchesInString:out options:0 range:NSMakeRange(0, out.length)];
+        out = [reStr stringByReplacingMatchesInString:out options:0
+                                               range:NSMakeRange(0, out.length)
+                                        withTemplate:@"\"Price\":\"0\""];
+    }
+    if (reNum) {
+        n += [reNum numberOfMatchesInString:out options:0 range:NSMakeRange(0, out.length)];
+        out = [reNum stringByReplacingMatchesInString:out options:0
+                                               range:NSMakeRange(0, out.length)
+                                        withTemplate:@"\"Price\":0"];
+    }
+    if (!out.length || n == 0 || [out isEqualToString:s]) return data;
+    NSData* d = [out dataUsingEncoding:NSUTF8StringEncoding];
+    if (!d) return data;
+    GMLog(@"boxlist 响应已改写：%lu 处兑换价归零（%lu → %lu 字节）",
+          (unsigned long)n, (unsigned long)data.length, (unsigned long)d.length);
+    return d;
+}
+
+/* NSURLSession 的 delegate 包装：把每个 task 的数据先攒起来，
+   等它结束时统一改写、一次性交给原 delegate，再原样回调完成事件。 */
+/* 单个 task 最多攒这么多字节；超过就认为不是要改的 JSON（大资源下载之类），
+   把已攒的原样吐出去、后续分片直通，既不改坏也别把内存吃爆。 */
+static const NSUInteger kGMBufCap = 6 * 1024 * 1024;
+
+@interface GMRespProxy : NSProxy
+@property (nonatomic, strong) id target;
+@property (nonatomic, strong) NSMutableDictionary* bufs;   /* taskIdentifier -> NSMutableData */
+@property (nonatomic, strong) NSMutableSet* passthru;      /* 已转直通的 taskIdentifier */
+@end
+
+@implementation GMRespProxy
+
+- (BOOL)respondsToSelector:(SEL)aSelector {
+    if (aSelector == @selector(URLSession:dataTask:didReceiveData:) ||
+        aSelector == @selector(URLSession:task:didCompleteWithError:)) return YES;
+    return [self.target respondsToSelector:aSelector];
+}
+
+- (BOOL)conformsToProtocol:(Protocol*)p {
+    return [self.target conformsToProtocol:p];
+}
+
+- (NSMethodSignature*)methodSignatureForSelector:(SEL)sel {
+    return [self.target methodSignatureForSelector:sel];
+}
+
+- (void)forwardInvocation:(NSInvocation*)inv {
+    if ([self.target respondsToSelector:[inv selector]]) [inv invokeWithTarget:self.target];
+}
+
+- (void)URLSession:(NSURLSession*)session dataTask:(NSURLSessionDataTask*)task didReceiveData:(NSData*)data {
+    if (!data.length || !task) return;
+    NSNumber* k = @(task.taskIdentifier);
+    BOOL flow = NO;         /* 这一片要直接透传（不参与改写） */
+    NSData* flush = nil;    /* 溢出时先补吐之前攒下的原文 */
+    @synchronized (self) {
+        if (!self.bufs) self.bufs = [NSMutableDictionary dictionary];
+        if (!self.passthru) self.passthru = [NSMutableSet set];
+        if ([self.passthru containsObject:k]) {
+            flow = YES;
+        } else {
+            NSMutableData* b = self.bufs[k];
+            if (!b) { b = [NSMutableData data]; self.bufs[k] = b; }
+            [b appendData:data];
+            if (b.length > kGMBufCap) {
+                flow = YES;
+                flush = [NSData dataWithData:b];
+                [self.bufs removeObjectForKey:k];
+                [self.passthru addObject:k];
+            }
+        }
+    }
+    if (!flow) return;
+
+    BOOL ok = [self.target respondsToSelector:@selector(URLSession:dataTask:didReceiveData:)];
+    if (!ok) return;
+    if (flush.length) [self.target URLSession:session dataTask:task didReceiveData:flush];
+    if (!flush.length || data != flush)
+        [self.target URLSession:session dataTask:task didReceiveData:data];
+}
+
+- (void)URLSession:(NSURLSession*)session task:(NSURLSessionTask*)task didCompleteWithError:(NSError*)error {
+    NSData* acc = nil;
+    if (task) {
+        NSNumber* k = @(task.taskIdentifier);
+        @synchronized (self) {
+            acc = self.bufs[k];                 /* 溢出过的 task 这里已经是 nil */
+            [self.bufs removeObjectForKey:k];
+            [self.passthru removeObject:k];
+        }
+    }
+    if (acc.length) {
+        NSData* patched = GMPatchBoxListData(acc);
+        if ([self.target respondsToSelector:@selector(URLSession:dataTask:didReceiveData:)]) {
+            [self.target URLSession:session dataTask:(NSURLSessionDataTask*)task didReceiveData:patched];
+        }
+    }
+    if ([self.target respondsToSelector:@selector(URLSession:task:didCompleteWithError:)]) {
+        [self.target URLSession:session task:task didCompleteWithError:error];
+    }
+}
+
+@end
+
+static id (*g_origSessionWithConfig)(id, SEL, NSURLSessionConfiguration*, id, NSOperationQueue*) = NULL;
+static NSURLSessionDataTask* (*g_origDataTaskCH)(id, SEL, NSURLRequest*,
+                                                void (^)(NSData*, NSURLResponse*, NSError*)) = NULL;
+
+static id GMSessionWithConfig(id self, SEL _cmd, NSURLSessionConfiguration* cfg,
+                              id delegate, NSOperationQueue* queue) {
+    if (delegate && ![delegate isKindOfClass:[GMRespProxy class]]) {
+        GMLog(@"NSURLSession delegate = %s（已套响应改写）", object_getClassName(delegate));
+        GMRespProxy* p = [GMRespProxy alloc];
+        p.target = delegate;
+        delegate = p;
+    }
+    return g_origSessionWithConfig(self, _cmd, cfg, delegate, queue);
+}
+
+static NSURLSessionDataTask* GMDataTaskWithCH(id self, SEL _cmd, NSURLRequest* req,
+                                              void (^handler)(NSData*, NSURLResponse*, NSError*)) {
+    if (!handler) return g_origDataTaskCH(self, _cmd, req, handler);
+    void (^wrapped)(NSData*, NSURLResponse*, NSError*) =
+        ^(NSData* d, NSURLResponse* r, NSError* e) {
+            handler(d ? GMPatchBoxListData(d) : d, r, e);
+        };
+    return g_origDataTaskCH(self, _cmd, req, wrapped);
+}
+
+static NSURLSessionDataTask* (*g_origDataTaskURLCH)(id, SEL, NSURL*,
+                                                    void (^)(NSData*, NSURLResponse*, NSError*)) = NULL;
+
+static NSURLSessionDataTask* GMDataTaskURLWithCH(id self, SEL _cmd, NSURL* url,
+                                                 void (^handler)(NSData*, NSURLResponse*, NSError*)) {
+    if (!handler) return g_origDataTaskURLCH(self, _cmd, url, handler);
+    void (^wrapped)(NSData*, NSURLResponse*, NSError*) =
+        ^(NSData* d, NSURLResponse* r, NSError* e) {
+            handler(d ? GMPatchBoxListData(d) : d, r, e);
+        };
+    return g_origDataTaskURLCH(self, _cmd, url, wrapped);
+}
+
+static void GMInstallNetHook(void) {
+    Class s = NSClassFromString(@"NSURLSession");
+    if (!s) { GMLog(@"网络钩子：拿不到 NSURLSession 类"); return; }
+
+    Method m1 = class_getClassMethod(s, @selector(sessionWithConfiguration:delegate:delegateQueue:));
+    if (m1) {
+        g_origSessionWithConfig = (void*)method_setImplementation(m1, (IMP)GMSessionWithConfig);
+        GMLog(@"网络钩子：已挂 sessionWithConfiguration:delegate:delegateQueue:");
+    } else {
+        GMLog(@"网络钩子：没有 sessionWithConfiguration:delegate:delegateQueue:");
+    }
+
+    Method m2 = class_getInstanceMethod(s, @selector(dataTaskWithRequest:completionHandler:));
+    if (m2) {
+        g_origDataTaskCH = (void*)method_setImplementation(m2, (IMP)GMDataTaskWithCH);
+        GMLog(@"网络钩子：已挂 dataTaskWithRequest:completionHandler:");
+    } else {
+        GMLog(@"网络钩子：没有 dataTaskWithRequest:completionHandler:");
+    }
+
+    Method m3 = class_getInstanceMethod(s, @selector(dataTaskWithURL:completionHandler:));
+    if (m3) {
+        g_origDataTaskURLCH = (void*)method_setImplementation(m3, (IMP)GMDataTaskURLWithCH);
+        GMLog(@"网络钩子：已挂 dataTaskWithURL:completionHandler:");
+    } else {
+        GMLog(@"网络钩子：没有 dataTaskWithURL:completionHandler:");
+    }
+}
+
 __attribute__((constructor))
 static void GMInjectEntry(void) {
     NSArray* dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -1830,6 +2029,9 @@ static void GMInjectEntry(void) {
     id savedServ = [[NSUserDefaults standardUserDefaults] objectForKey:@"GMInject.servMode"];
     if (savedServ) g_servMode = [savedServ boolValue];
     GMLog(@"落账模式：%@", g_servMode ? @"服务端（推荐）" : @"仅本地（会变负）");
+
+    /* 兑换商城价格归零：直接改 NSURLSession 收到的响应，不需要 mitmproxy */
+    GMInstallNetHook();
 
     pthread_t th;
     pthread_create(&th, NULL, Worker, NULL);
