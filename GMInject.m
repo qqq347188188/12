@@ -67,6 +67,8 @@ typedef const char*     (*fn_field_get_name)(Il2CppField*);
 typedef size_t          (*fn_image_get_class_count)(const Il2CppImage*);
 typedef Il2CppClass*    (*fn_image_get_class)(const Il2CppImage*, size_t);
 typedef const void*     (*fn_method_get_return_type)(MethodInfo*);
+typedef const void*     (*fn_class_get_type)(Il2CppClass*);
+typedef Il2CppObject*   (*fn_type_get_object)(const void*);
 
 static fn_domain_get               g_domain_get = NULL;
 static fn_domain_get_assemblies    g_get_assemblies = NULL;
@@ -100,6 +102,8 @@ static fn_field_get_name           g_field_name = NULL;
 static fn_image_get_class_count    g_image_class_count = NULL;
 static fn_image_get_class          g_image_get_class = NULL;
 static fn_method_get_return_type   g_method_ret = NULL;
+static fn_class_get_type           g_class_get_type = NULL;
+static fn_type_get_object          g_type_get_object = NULL;
 
 static void* g_unity_base = NULL;
 static NSString* g_doc = nil;
@@ -119,6 +123,8 @@ static BOOL g_servMode = YES;
 /* 前置声明：诊断函数定义在中间，会先用到这两个 */
 static void ParamTypeName(MethodInfo* m, uint32_t idx, char* out, size_t outLen);
 static BOOL MethodIsStatic(MethodInfo* m);
+static MethodInfo* FindNamedMethod(Il2CppClass* k, const char* name, uint32_t wantArgc);
+static Il2CppObject* GMFindUnityObject(Il2CppClass* target);
 
 static void GMLog(NSString* fmt, ...) {
     va_list ap; va_start(ap, fmt);
@@ -184,6 +190,8 @@ static BOOL BindIl2Cpp(void) {
     g_image_class_count = (fn_image_get_class_count)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class_count");
     g_image_get_class   = (fn_image_get_class)dlsym(RTLD_DEFAULT, "il2cpp_image_get_class");
     g_method_ret        = (fn_method_get_return_type)dlsym(RTLD_DEFAULT, "il2cpp_method_get_return_type");
+    g_class_get_type    = (fn_class_get_type)dlsym(RTLD_DEFAULT, "il2cpp_class_get_type");
+    g_type_get_object   = (fn_type_get_object)dlsym(RTLD_DEFAULT, "il2cpp_type_get_object");
     BOOL ok = g_domain_get && g_get_assemblies && g_get_image &&
               g_class_from_name && g_get_method && g_invoke;
     GMLog(@"il2cpp_* 绑定: %@  (domain_get=%p invoke=%p string_new=%p)",
@@ -267,11 +275,19 @@ static Il2CppObject* FindInstanceViaHost(Il2CppClass* target) {
     static const char* hosts[] = {"BackendManager", "GameManager", "ActivityDatabaseSystem",
                                   "BackendDatabase", "BackendGameCharacterDataManager", NULL};
     static Il2CppClass* hostCache[8] = {NULL};
+    static Il2CppObject* hostInst[8] = {NULL};
     for (int h = 0; hosts[h] && h < 8; h++) {
         if (!hostCache[h]) hostCache[h] = FindClass(hosts[h]);
         Il2CppClass* hk = hostCache[h];
         if (!hk || hk == target) continue;
-        Il2CppObject* ho = FindInstanceBasic(hk);
+        /* 宿主自己也可能没有 get_Instance（BackendManager 就是 MonoBehaviour），
+           这时从场景里按类型抓一个 */
+        Il2CppObject* ho = hostInst[h];
+        if (!ho) {
+            ho = FindInstanceBasic(hk);
+            if (!ho) ho = GMFindUnityObject(hk);
+            hostInst[h] = ho;
+        }
         if (!ho) continue;
         void* iter = NULL;
         Il2CppField* f = NULL;
@@ -589,6 +605,51 @@ static void FreeArgs(void** params, id __strong *keep, uint32_t argc, int max) {
 
 static void AttachIl2CppThread(void) {
     if (g_thread_attach && g_domain_get) g_thread_attach(g_domain_get());
+}
+
+/* 从场景里抓组件实例：UnityEngine.Object.FindObjectOfType(Type)。
+   BackendManager / BackendGameCharacterDataManager 这类管理器是 MonoBehaviour，
+   没有 get_Instance，只能按类型从场景里捞；
+   而 BackendDatabase 的实例就存在 BackendManager 的 db 字段里。 */
+static Il2CppObject* GMFindUnityObject(Il2CppClass* target) {
+    static BOOL reported = NO;
+    if (!target || !g_invoke || !g_class_get_type || !g_type_get_object) return NULL;
+    Il2CppClass* uo = FindClass("UnityEngine.Object");
+    if (!uo) {
+        if (!reported) { reported = YES; GMLog(@"找不到 UnityEngine.Object 类"); }
+        return NULL;
+    }
+    const void* t = g_class_get_type(target);
+    if (!t) return NULL;
+    Il2CppObject* typeObj = g_type_get_object(t);
+    if (!typeObj) return NULL;
+
+    static const char* names[] = {"FindObjectOfType", "FindObjectsOfType", NULL};
+    for (int n = 0; names[n]; n++) {
+        MethodInfo* m = FindNamedMethod(uo, names[n], 1);
+        if (!m) continue;
+        void* params[1] = {(void*)typeObj};
+        AttachIl2CppThread();
+        Il2CppObject* exc = NULL;
+        Il2CppObject* r = g_invoke(m, NULL, params, &exc);
+        if (exc || !r) continue;
+        if (n == 1) {
+            /* 返回的是数组：Il2CppArray 头 0x18 是长度，元素从 0x20 开始 */
+            size_t len = *(size_t*)((uint8_t*)r + 0x18);
+            if (len == 0) continue;
+            r = *(Il2CppObject**)((uint8_t*)r + 0x20);
+            if (!r) continue;
+        }
+        GMLog(@"场景对象 %s 通过 %s 拿到 %p",
+              g_class_name ? g_class_name(target) : "?", names[n], r);
+        return r;
+    }
+    if (!reported) {
+        reported = YES;
+        GMLog(@"UnityEngine.Object 上没有 FindObjectOfType(Type)，候选方法如下：");
+        LogMethodsLike(uo, "Find");
+    }
+    return NULL;
 }
 
 /* 同名方法里挑一个：精确参数个数优先，否则取参数最少的（重载常见，绝不瞎塞） */
