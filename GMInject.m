@@ -116,6 +116,10 @@ static NSString* g_lastNote = nil;     /* 成功但需要额外说明的话，�
    所以默认必须是 YES。 */
 static BOOL g_servMode = YES;
 
+/* 前置声明：诊断函数定义在中间，会先用到这两个 */
+static void ParamTypeName(MethodInfo* m, uint32_t idx, char* out, size_t outLen);
+static BOOL MethodIsStatic(MethodInfo* m);
+
 static void GMLog(NSString* fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString* s = [[NSString alloc] initWithFormat:fmt arguments:ap];
