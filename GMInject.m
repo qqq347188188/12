@@ -1057,6 +1057,7 @@ static NSString* GMCarNameFor(long long code) {
    注意：实测签名是 BuyCar(System.String carID, System.Int32 price)，
    以前把 carID 填空串、把 id 塞进 price，服务端会写进一台「空 id 的车」，
    重登直接卡在登录 80%。 */
+__attribute__((unused))
 static BOOL GMCallBuyCar(NSString* carCode, long long carId) {
     static const char* classes[] = {"BackendGameVirtualPurchaseManager",
                                     "BackendDatabase", "BackendManager", NULL};
@@ -1231,8 +1232,12 @@ static BOOL GMCallAddItem(NSString* code, long long count) {
 
     /* 卡车类 id 绝不能走 AddItem：会往物品栏塞一台假车，重登卡登录 80% */
     if (GMIsTruckCode(arg0)) {
-        GMLog(@"代码 %@ 是车辆（%@），不走 AddItem，改走购车接口", code, GMCarNameFor(arg0) ?: @"?");
-        return GMCallBuyCar(code, arg0);
+        /* 实测 AddItem 与 BuyCar 两条路都会把车辆数据写坏、重登卡登录 80%，
+           这里直接拒绝，任何入口都不再放行购车。 */
+        GMLog(@"代码 %@ 是车辆（%@），客户端发不了车，已拒绝",
+              code, GMCarNameFor(arg0) ?: @"?");
+        g_lastErr = @"车辆不能通过客户端接口发放（会写坏存档、卡登录 80%）。\n请用刷出来的金条在游戏内商城购买或开箱抽取。";
+        return NO;
     }
 
     MethodInfo* m = FindNamedMethod(k, [meth UTF8String], 0xFFFFFFFFu);
@@ -1652,21 +1657,27 @@ static BOOL GMCallAddItem(NSString* code, long long count) {
     NSString* name = self.names[idx];
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
-    /* 车辆走的是服务端购车接口，失败有可能把角色数据写坏、重登卡 80%，
-       所以先确认一次，并提示先备份存档。 */
+    /* 车辆：客户端没有任何「安全发一台车」的入口，这三种都试过了
+        · AddItem(id)          → 往物品栏塞一台假车，重登卡登录 80%
+        · BuyCar(id, 0)        → 实测一样卡 80%，70017 是可发放物品 id，不是车辆 id
+        · SetCarUnlock(id,true)→ 纯本地标记，且拿不到 BackendDatabase 实例
+       所以这里只解释，不再默认提供会写坏数据的按钮。 */
     long long asId = [code longLongValue];
     if (GMIsTruckCode(asId)) {
         NSString* carName = GMCarNameFor(asId) ?: name;
         NSString* msg = [NSString stringWithFormat:
-            @"%@（%@）是车辆，会调用服务端购车 BuyCar（carID 原样传，price 传 0），不是往物品栏塞货。\n\n"
-            @"如果服务端不认这个 id，可能再次卡在登录 80%%。建议先在 Filza 里把游戏的 Documents 备份一份再试。",
-            carName, code];
-        UIAlertController* ask = [UIAlertController alertControllerWithTitle:@"这是车辆"
+            @"%@（%@）是车辆，客户端发不了车，别用这几条路：\n\n"
+            @"· 刷物品接口只会往物品栏塞一台假车，重登卡登录 80%%\n"
+            @"· BuyCar(%@, 0) 已经实测过，同样卡 80%%\n\n"
+            @"车的数据由服务端下发，只能在游戏里用正规流程拿：\n"
+            @"用刷出来的金条/钥匙去商城购买、开箱抽取。",
+            carName, code, code];
+        UIAlertController* ask = [UIAlertController alertControllerWithTitle:@"车辆不能这样刷"
                                                                     message:msg
                                                              preferredStyle:UIAlertControllerStyleAlert];
-        [ask addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        [ask addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleCancel handler:nil]];
         __weak GMItemsVC* ws = self;
-        [ask addAction:[UIAlertAction actionWithTitle:@"仅本地解锁（安全）"
+        [ask addAction:[UIAlertAction actionWithTitle:@"仅本地解锁（会失效）"
                                                style:UIAlertActionStyleDefault
                                              handler:^(UIAlertAction* a) {
             GMItemsVC* me = ws;
@@ -1683,12 +1694,6 @@ static BOOL GMCallAddItem(NSString* code, long long count) {
                 [r addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
                 [me presentViewController:r animated:YES completion:nil];
             });
-        }]];
-        [ask addAction:[UIAlertAction actionWithTitle:@"继续购买（有风险）"
-                                               style:UIAlertActionStyleDestructive
-                                             handler:^(UIAlertAction* a) {
-            GMItemsVC* me = ws;
-            if (me) [me runCode:code count:cnt name:name];
         }]];
         [self presentViewController:ask animated:YES completion:nil];
         return;
