@@ -754,9 +754,13 @@ static NSString* GMCarNameFor(long long code) {
 }
 
 /* 依次试 BuyCar / UnlockCar / SetCarUnlock，参数按运行时签名填：
-   第一个整型 = 车辆 id，其余整型 = 0，bool = true，string = 空串。
-   名字对不上、类型不认识就只打印签名，绝不瞎调。 */
-static BOOL GMCallBuyCar(long long carId) {
+     · 第一个 String → 车辆代码原文（"70017" / "00001"，前导零不能丢）
+     · 整型          → 0（BuyCar 的 price 传 0，等于不让客户端多扣钱）
+     · bool          → true
+   注意：实测签名是 BuyCar(System.String carID, System.Int32 price)，
+   以前把 carID 填空串、把 id 塞进 price，服务端会写进一台「空 id 的车」，
+   重登直接卡在登录 80%。 */
+static BOOL GMCallBuyCar(NSString* carCode, long long carId) {
     static const char* classes[] = {"BackendGameVirtualPurchaseManager",
                                     "BackendDatabase", "BackendManager", NULL};
     static const char* names[] = {"BuyCar", "UnlockCar", "SetCarUnlock", NULL};
@@ -800,24 +804,27 @@ static BOOL GMCallBuyCar(long long carId) {
         return NO;
     }
 
+    NSString* codeStr = carCode.length ? carCode : [NSString stringWithFormat:@"%lld", carId];
     NSMutableArray* vals = [NSMutableArray arrayWithCapacity:argc];
-    BOOL usedId = NO;
+    BOOL usedCode = NO;
     for (uint32_t i = 0; i < argc; i++) {
         char tn[160];
         ParamTypeName(m, i, tn, sizeof(tn));
         if (strstr(tn, "String")) {
-            [vals addObject:@""];
+            /* 第一个字符串就是车辆代码，原样给（"00001" 不能变成 "1"） */
+            [vals addObject:(usedCode ? @"" : codeStr)];
+            usedCode = YES;
         } else if (strstr(tn, "Boolean")) {
             [vals addObject:@YES];
         } else if (strstr(tn, "Int") || strstr(tn, "Enum")) {
-            [vals addObject:usedId ? @(0) : @(carId)];
-            usedId = YES;
+            [vals addObject:@(0)];      /* price 等一律 0 */
         } else {
             GMLog(@"购车接口参数 %u 类型「%s」无法安全填值，放弃调用", i, tn[0] ? tn : "?");
             g_lastErr = @"购车接口的参数类型不认识，已放弃（不会崩）";
             return NO;
         }
     }
+    GMLog(@"购车参数：%@", [vals componentsJoinedByString:@", "]);
 
     void* params[8] = {0};
     id keep[8] = {nil};
@@ -830,13 +837,66 @@ static BOOL GMCallBuyCar(long long carId) {
     Il2CppObject* exc = NULL;
     Il2CppObject* ret = g_invoke(m, inst, params, &exc);
     FreeArgs(params, keep, argc, 8);
-    GMLog(@"购车调用 carId=%lld 数量=%u ret=%p exc=%p", carId, argc, ret, exc);
+    GMLog(@"购车调用 carId=%lld argc=%u ret=%p exc=%p", carId, argc, ret, exc);
     if (exc) {
         g_lastErr = @"购车接口报错（服务端可能拒绝这台车，或余额不够）";
         return NO;
     }
     g_lastNote = [NSString stringWithFormat:@"车辆 id %lld 已通过 %s 处理。\n重进游戏看车库，若车没出现说明只做了解锁标记、没上报服务端。",
                   carId, hitName ? hitName : "?"];
+    return YES;
+}
+
+/* 只在本地打「已解锁」标记，不发任何请求：
+   不会把服务端角色数据写坏，代价是重登后大概率失效。
+   签名实测：BackendDatabase.SetCarUnlock(System.String id, System.Boolean value)。 */
+static BOOL GMCallLocalCarUnlock(NSString* carCode) {
+    g_lastErr = nil;
+    g_lastNote = nil;
+    Il2CppClass* k = FindClass("BackendDatabase");
+    if (!k) { g_lastErr = @"找不到 BackendDatabase"; return NO; }
+    MethodInfo* m = FindNamedMethod(k, "SetCarUnlock", 0xFFFFFFFFu);
+    if (!m) { g_lastErr = @"BackendDatabase 里没有 SetCarUnlock"; return NO; }
+    LogMethodSig(m, "SetCarUnlock");
+
+    uint32_t argc = g_param_count ? g_param_count(m) : 0;
+    if (argc == 0 || argc > 8) { g_lastErr = @"SetCarUnlock 参数个数异常"; return NO; }
+    BOOL isStatic = MethodIsStatic(m);
+    Il2CppObject* inst = isStatic ? NULL : FindInstance(k);
+    if (!isStatic && !inst) {
+        g_lastErr = @"SetCarUnlock 是实例方法，但拿不到 BackendDatabase 实例";
+        return NO;
+    }
+
+    NSMutableArray* vals = [NSMutableArray arrayWithCapacity:argc];
+    BOOL usedCode = NO;
+    for (uint32_t i = 0; i < argc; i++) {
+        char tn[160];
+        ParamTypeName(m, i, tn, sizeof(tn));
+        if (strstr(tn, "String")) {
+            [vals addObject:(usedCode ? @"" : (carCode ?: @""))];
+            usedCode = YES;
+        } else if (strstr(tn, "Boolean")) {
+            [vals addObject:@YES];
+        } else {
+            [vals addObject:@(0)];
+        }
+    }
+    GMLog(@"本地解锁参数：%@", [vals componentsJoinedByString:@", "]);
+
+    void* params[8] = {0};
+    id keep[8] = {nil};
+    if (!BuildArgsTyped(m, vals, params, keep, argc, 8)) {
+        g_lastErr = @"SetCarUnlock 参数无法装箱";
+        return NO;
+    }
+    AttachIl2CppThread();
+    Il2CppObject* exc = NULL;
+    Il2CppObject* ret = g_invoke(m, inst, params, &exc);
+    FreeArgs(params, keep, argc, 8);
+    GMLog(@"本地解锁调用 ret=%p exc=%p", ret, exc);
+    if (exc) { g_lastErr = @"SetCarUnlock 报错"; return NO; }
+    g_lastNote = @"只在本地打了已解锁标记，没有上报服务端。\n当前这次游戏里能看到车，重进可能就没了。";
     return YES;
 }
 
@@ -866,7 +926,7 @@ static BOOL GMCallAddItem(NSString* code, long long count) {
     /* 卡车类 id 绝不能走 AddItem：会往物品栏塞一台假车，重登卡登录 80% */
     if (GMIsTruckCode(arg0)) {
         GMLog(@"代码 %@ 是车辆（%@），不走 AddItem，改走购车接口", code, GMCarNameFor(arg0) ?: @"?");
-        return GMCallBuyCar(arg0);
+        return GMCallBuyCar(code, arg0);
     }
 
     MethodInfo* m = FindNamedMethod(k, [meth UTF8String], 0xFFFFFFFFu);
@@ -1242,15 +1302,8 @@ static BOOL GMCallAddItem(NSString* code, long long count) {
     return cell;
 }
 
-- (void)tableView:(UITableView*)tableView didSelectRowAtIndexPath:(NSIndexPath*)indexPath {
-    [self.view endEditing:YES];
-    long long cnt = [self.countField.text longLongValue];
-    if (cnt <= 0) cnt = 999;
-    NSUInteger idx = [self.filtered[indexPath.row] unsignedIntegerValue];
-    NSString* code = self.codes[idx];
-    NSString* name = self.names[idx];
+- (void)runCode:(NSString*)code count:(long long)cnt name:(NSString*)name {
     BOOL ok = GMCallAddItem(code, cnt);
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
     NSString* title = ok ? @"已刷出" : @"刷出失败";
     NSString* err = g_lastErr;
@@ -1282,6 +1335,60 @@ static BOOL GMCallAddItem(NSString* code, long long count) {
         [alert addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
         [me presentViewController:alert animated:YES completion:nil];
     });
+}
+
+- (void)tableView:(UITableView*)tableView didSelectRowAtIndexPath:(NSIndexPath*)indexPath {
+    [self.view endEditing:YES];
+    long long cnt = [self.countField.text longLongValue];
+    if (cnt <= 0) cnt = 999;
+    NSUInteger idx = [self.filtered[indexPath.row] unsignedIntegerValue];
+    NSString* code = self.codes[idx];
+    NSString* name = self.names[idx];
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+
+    /* 车辆走的是服务端购车接口，失败有可能把角色数据写坏、重登卡 80%，
+       所以先确认一次，并提示先备份存档。 */
+    long long asId = [code longLongValue];
+    if (GMIsTruckCode(asId)) {
+        NSString* carName = GMCarNameFor(asId) ?: name;
+        NSString* msg = [NSString stringWithFormat:
+            @"%@（%@）是车辆，会调用服务端购车 BuyCar（carID 原样传，price 传 0），不是往物品栏塞货。\n\n"
+            @"如果服务端不认这个 id，可能再次卡在登录 80%%。建议先在 Filza 里把游戏的 Documents 备份一份再试。",
+            carName, code];
+        UIAlertController* ask = [UIAlertController alertControllerWithTitle:@"这是车辆"
+                                                                    message:msg
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ask addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        __weak GMItemsVC* ws = self;
+        [ask addAction:[UIAlertAction actionWithTitle:@"仅本地解锁（安全）"
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(UIAlertAction* a) {
+            GMItemsVC* me = ws;
+            if (!me) return;
+            BOOL ok = GMCallLocalCarUnlock(code);
+            NSString* body = ok ? (g_lastNote ?: @"已在本地解锁")
+                                : [NSString stringWithFormat:@"原因：%@", g_lastErr ?: @"未知"];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (me.presentedViewController) return;
+                UIAlertController* r = [UIAlertController alertControllerWithTitle:(ok ? @"已本地解锁" : @"本地解锁失败")
+                                                                           message:body
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+                [r addAction:[UIAlertAction actionWithTitle:@"好的" style:UIAlertActionStyleDefault handler:nil]];
+                [me presentViewController:r animated:YES completion:nil];
+            });
+        }]];
+        [ask addAction:[UIAlertAction actionWithTitle:@"继续购买（有风险）"
+                                               style:UIAlertActionStyleDestructive
+                                             handler:^(UIAlertAction* a) {
+            GMItemsVC* me = ws;
+            if (me) [me runCode:code count:cnt name:name];
+        }]];
+        [self presentViewController:ask animated:YES completion:nil];
+        return;
+    }
+
+    [self runCode:code count:cnt name:name];
 }
 
 @end
