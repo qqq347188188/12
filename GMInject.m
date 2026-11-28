@@ -1826,20 +1826,65 @@ static void GMCreateOverlay(void) {
      · 拦截响应数据，把 exchangeMallInfo 里每条 "Price":"xxx" 改成 "Price":"0"。
    只处理正文里出现 exchangeMallInfo 的响应，其它流量一个字节都不动；
    不是 UTF-8 明文（比如 gzip 未解开）时直接原样放行，绝不破坏数据。 */
-static NSData* GMPatchBoxListData(NSData* data) {
-    if (data.length < 32) return data;
+/* ---------- 可外部调参的匹配规则（改文件即可，不用重编 dylib） ----------
+   Documents/GMNet/patch_keys.txt    响应正文（或 URL）必须包含的关键字，一行一个；写 * 表示全部响应
+   Documents/GMNet/patch_fields.txt  要归零的字段名，一行一个
+   文件不存在时用下面这对默认值。 */
+static NSArray* GMReadRuleFile(NSString* name, NSArray* def) {
+    NSString* p = [[g_doc stringByAppendingPathComponent:@"GMNet"] stringByAppendingPathComponent:name];
+    NSString* txt = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+    if (!txt.length) return def;
+    NSMutableArray* a = [NSMutableArray array];
+    for (NSString* ln in [txt componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSString* t = [ln stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (!t.length || [t hasPrefix:@"#"]) continue;
+        [a addObject:t];
+    }
+    return a.count ? a : def;
+}
+
+static BOOL GMBoxBodyMatches(NSString* s, NSURL* url) {
+    static NSArray* keys = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        keys = GMReadRuleFile(@"patch_keys.txt", @[@"exchangeMallInfo", @"boxlist", @"BoxList"]);
+    });
+    NSString* u = url.absoluteString ?: @"";
+    for (NSString* k in keys) {
+        if ([k isEqualToString:@"*"]) return YES;
+        if ([s rangeOfString:k].location != NSNotFound) return YES;
+        if (u.length && [u rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+static NSData* GMPatchBoxListData(NSData* data, NSURL* url) {
+    if (data.length < 8) return data;
     NSString* s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    if (!s || [s rangeOfString:@"exchangeMallInfo"].location == NSNotFound) return data;
+    if (!s || !GMBoxBodyMatches(s, url)) return data;
 
     static NSRegularExpression* reStr = nil;
     static NSRegularExpression* reNum = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        /* 兑换价两种写法都要覆盖：字符串 "Price":"1500"、数字 "Price":1500 */
-        reStr = [NSRegularExpression regularExpressionWithPattern:@"\"Price\"\\s*:\\s*\"[^\"]*\""
-                                                          options:0 error:nil];
-        reNum = [NSRegularExpression regularExpressionWithPattern:@"\"Price\"\\s*:\\s*-?[0-9]+(?:\\.[0-9]+)?"
-                                                          options:0 error:nil];
+        NSArray* fields = GMReadRuleFile(@"patch_fields.txt",
+            @[@"Price", @"price", @"Cost", @"cost", @"NeedNum", @"needNum",
+              @"ExchangePrice", @"exchangePrice"]);
+        NSMutableArray* alts = [NSMutableArray array];
+        for (NSString* f in fields) {
+            NSString* e = [NSRegularExpression escapedPatternForString:f];
+            if (e.length) [alts addObject:e];
+        }
+        NSString* alt = [alts componentsJoinedByString:@"|"];
+        if (alt.length) {
+            /* 两种写法都覆盖：字符串 "Price":"1500"、数字 "Price":1500 */
+            reStr = [NSRegularExpression regularExpressionWithPattern:
+                    [NSString stringWithFormat:@"\"((?:%@))\"\\s*:\\s*\"[^\"]*\"", alt]
+                                                             options:0 error:nil];
+            reNum = [NSRegularExpression regularExpressionWithPattern:
+                    [NSString stringWithFormat:@"\"((?:%@))\"\\s*:\\s*-?[0-9]+(?:\\.[0-9]+)?", alt]
+                                                             options:0 error:nil];
+        }
     });
     if (!reStr && !reNum) return data;
 
@@ -1849,20 +1894,130 @@ static NSData* GMPatchBoxListData(NSData* data) {
         n += [reStr numberOfMatchesInString:out options:0 range:NSMakeRange(0, out.length)];
         out = [reStr stringByReplacingMatchesInString:out options:0
                                                range:NSMakeRange(0, out.length)
-                                        withTemplate:@"\"Price\":\"0\""];
+                                        withTemplate:@"\"$1\":\"0\""];
     }
     if (reNum) {
         n += [reNum numberOfMatchesInString:out options:0 range:NSMakeRange(0, out.length)];
         out = [reNum stringByReplacingMatchesInString:out options:0
                                                range:NSMakeRange(0, out.length)
-                                        withTemplate:@"\"Price\":0"];
+                                        withTemplate:@"\"$1\":0"];
     }
-    if (!out.length || n == 0 || [out isEqualToString:s]) return data;
+    if (!out.length || [out isEqualToString:s]) return data;
+    if (n == 0) {
+        static int missLog = 0;
+        if (missLog < 5) { missLog++; GMLog(@"命中关键字但没找到可归零字段：%@", url.absoluteString ?: @"?"); }
+        return data;
+    }
     NSData* d = [out dataUsingEncoding:NSUTF8StringEncoding];
     if (!d) return data;
-    GMLog(@"boxlist 响应已改写：%lu 处兑换价归零（%lu → %lu 字节）",
-          (unsigned long)n, (unsigned long)data.length, (unsigned long)d.length);
+    GMLog(@"boxlist 响应已改写：%lu 处兑换价归零（%lu → %lu 字节）%@",
+          (unsigned long)n, (unsigned long)data.length, (unsigned long)d.length,
+          url.absoluteString ?: @"");
     return d;
+}
+
+/* ================= 响应落盘：抓不到包也能看真实结构 =================
+   这游戏普通抓包工具抓不到（Unity 自带 HTTP 层 + 证书固定/私有 TLS），
+   hondor 这类系统级工具能抓是因为它把 CA 装到设备信任链里。
+   我们已经在进程内了，所以直接把每份响应写出来：
+     Documents/GMNet/index.log  序号/状态码/长度/URL 一览
+     Documents/GMNet/NNN_xxx.bin 正文（≤1MB，单次启动最多 200 份）
+   拷出 index.log 就知道 boxlist 接口长什么样，再用正文定字段名。 */
+static NSString* g_netDir = nil;
+static dispatch_queue_t g_netQ = NULL;
+static NSUInteger g_netIdx = 0;
+
+static void GMNetInit(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    g_netDir = [g_doc stringByAppendingPathComponent:@"GMNet"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:g_netDir
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    g_netQ = dispatch_queue_create("gm.net.dump", DISPATCH_QUEUE_SERIAL);
+
+    /* 首次运行生成规则模板：改这两个文本文件即可调匹配关键字/字段名，不用重编 dylib */
+    NSFileManager* fm = [NSFileManager defaultManager];
+    NSString* kp = [g_netDir stringByAppendingPathComponent:@"patch_keys.txt"];
+    NSString* fp = [g_netDir stringByAppendingPathComponent:@"patch_fields.txt"];
+    if (![fm fileExistsAtPath:kp]) {
+        [@"# 响应正文或 URL 含以下任一字样才改写，一行一个；写 * 表示全部响应\nexchangeMallInfo\nboxlist\nBoxList\n"
+            writeToFile:kp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    if (![fm fileExistsAtPath:fp]) {
+        [@"# 要归零的字段名，一行一个\nPrice\nprice\nCost\ncost\nNeedNum\nneedNum\nExchangePrice\nexchangePrice\n"
+            writeToFile:fp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    GMLog(@"网络落盘目录：%@（patch_keys.txt / patch_fields.txt 可直接改）", g_netDir);
+}
+
+static NSString* GMSafeName(NSString* s) {
+    if (!s.length) return @"unknown";
+    NSMutableString* m = [NSMutableString stringWithCapacity:s.length];
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') {
+            [m appendFormat:@"%C", c];
+        } else {
+            [m appendString:@"_"];
+        }
+    }
+    return (m.length > 64) ? [m substringToIndex:64] : m;
+}
+
+/* 在字节层面找关键字，避免为了判断再解码一次字符串 */
+static BOOL GMDataContains(NSData* d, const char* needle) {
+    size_t nl = strlen(needle);
+    if (!nl || d.length < nl) return NO;
+    const unsigned char* p = (const unsigned char*)d.bytes;
+    NSUInteger lim = d.length - nl;
+    for (NSUInteger i = 0; i <= lim; i++) {
+        if (p[i] == (unsigned char)needle[0] && memcmp(p + i, needle, nl) == 0) return YES;
+    }
+    return NO;
+}
+
+static void GMNetNoteResponse(NSURLResponse* resp, NSURL* url, NSData* body, BOOL patched) {
+    GMNetInit();
+    NSString* u = url.absoluteString.length ? url.absoluteString
+                                            : (resp.URL.absoluteString ?: @"?");
+    NSInteger code = 0;
+    if ([resp isKindOfClass:[NSHTTPURLResponse class]])
+        code = ((NSHTTPURLResponse*)resp).statusCode;
+    NSUInteger n = body.length;
+
+    /* 目标接口（含 boxlist / 兑换商城字样）的响应不吃配额，
+       免得 200 份名额先被图片、manifest 这些小文件占满。
+       判定放到 dump 队列里做，不占用 Unity 的网络回调线程。 */
+    dispatch_async(g_netQ, ^{
+        BOOL important = (n > 0 && n <= 4 * 1024 * 1024) &&
+            (GMDataContains(body, "exchangeMallInfo") || GMDataContains(body, "boxlist") ||
+             GMDataContains(body, "BoxList") || GMDataContains(body, "exchangeMall"));
+        NSUInteger idx = ++g_netIdx;
+        NSString* line = [NSString stringWithFormat:@"#%03lu  %ld  %lu B%s%s  %@\n",
+                          (unsigned long)idx, (long)code, (unsigned long)n,
+                          important ? "  [可能目标]" : "", patched ? "  [已改写]" : "", u];
+        NSString* idxFile = [g_netDir stringByAppendingPathComponent:@"index.log"];
+        NSFileManager* fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:idxFile]) [fm createFileAtPath:idxFile contents:nil attributes:nil];
+        NSFileHandle* fh = [NSFileHandle fileHandleForWritingAtPath:idxFile];
+        if (fh) {
+            @try {
+                [fh seekToEndOfFile];
+                [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+                [fh closeFile];
+            } @catch (id e) {}
+        }
+        /* 正文落盘：普通响应 ≤1MB 且前 200 份，目标响应放宽到 4MB 且不受配额限制 */
+        NSUInteger cap = important ? (4 * 1024 * 1024) : (1024 * 1024);
+        BOOL keepFile = (n > 0 && n <= cap && (important || idx <= 200));
+        if (keepFile) {
+            NSString* name = [NSString stringWithFormat:@"%03lu_%ld_%@.bin",
+                              (unsigned long)idx, (long)code, GMSafeName(u)];
+            [body writeToFile:[g_netDir stringByAppendingPathComponent:name] atomically:YES];
+        }
+    });
 }
 
 /* NSURLSession 的 delegate 包装：把每个 task 的数据先攒起来，
@@ -1880,8 +2035,9 @@ static const NSUInteger kGMBufCap = 6 * 1024 * 1024;
 @implementation GMRespProxy
 
 - (BOOL)respondsToSelector:(SEL)aSelector {
-    if (aSelector == @selector(URLSession:dataTask:didReceiveData:) ||
-        aSelector == @selector(URLSession:task:didCompleteWithError:)) return YES;
+    /* didReceiveData 必须跟着 target 走：target 不实现就说明它本来就不收数据，
+       我们硬声明 YES 会把数据吞掉（游戏直接白屏）。完成回调则必须声明，好拿时机。 */
+    if (aSelector == @selector(URLSession:task:didCompleteWithError:)) return YES;
     return [self.target respondsToSelector:aSelector];
 }
 
@@ -1939,10 +2095,16 @@ static const NSUInteger kGMBufCap = 6 * 1024 * 1024;
         }
     }
     if (acc.length) {
-        NSData* patched = GMPatchBoxListData(acc);
+        NSData* patched = GMPatchBoxListData(acc, task.originalRequest.URL ?: task.currentRequest.URL);
+        /* 原文和改写后的都留档，方便对照到底改了哪几个字段 */
+        GMNetNoteResponse(task.response, task.originalRequest.URL, acc, (patched != acc));
+        if (patched != acc)
+            GMNetNoteResponse(task.response, task.originalRequest.URL, patched, YES);
         if ([self.target respondsToSelector:@selector(URLSession:dataTask:didReceiveData:)]) {
             [self.target URLSession:session dataTask:(NSURLSessionDataTask*)task didReceiveData:patched];
         }
+    } else {
+        GMNetNoteResponse(task.response, task.originalRequest.URL, nil, NO);
     }
     if ([self.target respondsToSelector:@selector(URLSession:task:didCompleteWithError:)]) {
         [self.target URLSession:session task:task didCompleteWithError:error];
@@ -1971,7 +2133,10 @@ static NSURLSessionDataTask* GMDataTaskWithCH(id self, SEL _cmd, NSURLRequest* r
     if (!handler) return g_origDataTaskCH(self, _cmd, req, handler);
     void (^wrapped)(NSData*, NSURLResponse*, NSError*) =
         ^(NSData* d, NSURLResponse* r, NSError* e) {
-            handler(d ? GMPatchBoxListData(d) : d, r, e);
+            NSData* p = d ? GMPatchBoxListData(d, req.URL) : d;
+            GMNetNoteResponse(r, req.URL, d, (p != d));
+            if (p != d) GMNetNoteResponse(r, req.URL, p, YES);
+            handler(p, r, e);
         };
     return g_origDataTaskCH(self, _cmd, req, wrapped);
 }
@@ -1984,7 +2149,10 @@ static NSURLSessionDataTask* GMDataTaskURLWithCH(id self, SEL _cmd, NSURL* url,
     if (!handler) return g_origDataTaskURLCH(self, _cmd, url, handler);
     void (^wrapped)(NSData*, NSURLResponse*, NSError*) =
         ^(NSData* d, NSURLResponse* r, NSError* e) {
-            handler(d ? GMPatchBoxListData(d) : d, r, e);
+            NSData* p = d ? GMPatchBoxListData(d, url) : d;
+            GMNetNoteResponse(r, url, d, (p != d));
+            if (p != d) GMNetNoteResponse(r, url, p, YES);
+            handler(p, r, e);
         };
     return g_origDataTaskURLCH(self, _cmd, url, wrapped);
 }
@@ -2031,6 +2199,7 @@ static void GMInjectEntry(void) {
     GMLog(@"落账模式：%@", g_servMode ? @"服务端（推荐）" : @"仅本地（会变负）");
 
     /* 兑换商城价格归零：直接改 NSURLSession 收到的响应，不需要 mitmproxy */
+    GMNetInit();        /* 建好 Documents/GMNet，并把目录路径写进日志 */
     GMInstallNetHook();
 
     pthread_t th;
