@@ -125,6 +125,7 @@ static void ParamTypeName(MethodInfo* m, uint32_t idx, char* out, size_t outLen)
 static BOOL MethodIsStatic(MethodInfo* m);
 static MethodInfo* FindNamedMethod(Il2CppClass* k, const char* name, uint32_t wantArgc);
 static Il2CppObject* GMFindUnityObject(Il2CppClass* target);
+static Il2CppObject* GMDeepFieldSearch(Il2CppClass* target, int maxDepth);
 
 static void GMLog(NSString* fmt, ...) {
     va_list ap; va_start(ap, fmt);
@@ -311,7 +312,9 @@ static Il2CppObject* FindInstanceViaHost(Il2CppClass* target) {
 static Il2CppObject* FindInstance(Il2CppClass* k) {
     Il2CppObject* o = FindInstanceBasic(k);
     if (o) return o;
-    return FindInstanceViaHost(k);
+    o = FindInstanceViaHost(k);
+    if (o) return o;
+    return GMDeepFieldSearch(k, 2);       /* GameManager → BackendManager → db 这种两跳 */
 }
 
 /* 最后一条路：遍历全部 image 的全部类，找「静态字段的类型正好是目标类」。
@@ -322,6 +325,13 @@ static Il2CppObject* GMScanStaticFieldInstance(Il2CppClass* target) {
         !g_image_class_count || !g_image_get_class || !g_class_get_fields) {
         return NULL;
     }
+    /* 扫一次要遍历两万多个类，失败过的目标不要重复扫 */
+    static Il2CppClass* tried[4] = {NULL};
+    static int triedN = 0;
+    for (int i = 0; i < triedN; i++) {
+        if (tried[i] == target) return NULL;
+    }
+    if (triedN < 4) tried[triedN++] = target;
     Il2CppDomain* dom = g_domain_get();
     if (!dom) return NULL;
 
@@ -646,9 +656,109 @@ static Il2CppObject* GMFindUnityObject(Il2CppClass* target) {
     }
     if (!reported) {
         reported = YES;
-        GMLog(@"UnityEngine.Object 上没有 FindObjectOfType(Type)，候选方法如下：");
-        LogMethodsLike(uo, "Find");
+        GMLog(@"场景里抓不到 %s（FindObjectOfType / FindObjectsOfType 都返回空）",
+              g_class_name ? g_class_name(target) : "?");
     }
+    return NULL;
+}
+
+/* 对象图里按字段类型做广度搜索：管理器常常是「A 持有 B、B 持有 C」这种两跳关系。
+   只展开类名含 Manager / Database / Backend / System 的引用字段，
+   避免把一堆不相干对象塞进队列（也降低遇到无效指针的概率）。 */
+static Il2CppObject* GMDeepFieldSearch(Il2CppClass* target, int maxDepth) {
+    if (!target || !g_class_get_fields || !g_field_type || !g_field_get || !g_object_class) return NULL;
+
+    /* 找到过的实例缓存下来：对账会短时间内反复问同一个类，不能每次都扫一遍对象图 */
+    static Il2CppClass* cachedKey[8] = {NULL};
+    static Il2CppObject* cachedVal[8] = {NULL};
+    static int cachedN = 0;
+    for (int i = 0; i < cachedN; i++) {
+        if (cachedKey[i] == target && cachedVal[i]) return cachedVal[i];
+    }
+
+    static const char* seeds[] = {"GameManager", "ActivityDatabaseSystem",
+                                  "BackendGameCharacterDataManager",
+                                  "CoreBackendManager", "BackendManager", NULL};
+
+    NSMutableArray* objs = [NSMutableArray array];
+    NSMutableArray* deps = [NSMutableArray array];
+    NSMutableSet* seen = [NSMutableSet set];
+
+    for (int i = 0; seeds[i]; i++) {
+        Il2CppClass* sk = FindClass(seeds[i]);
+        if (!sk) continue;
+        Il2CppObject* o = FindInstanceBasic(sk);
+        if (!o) o = GMFindUnityObject(sk);
+        if (!o && (strcmp(seeds[i], "BackendManager") == 0 ||
+                   strcmp(seeds[i], "CoreBackendManager") == 0)) {
+            /* 这两个管理器可能被别的类的静态字段持有，全类扫一次 */
+            o = GMScanStaticFieldInstance(sk);
+        }
+        if (!o) continue;
+        NSString* key = [NSString stringWithFormat:@"%p", o];
+        if ([seen containsObject:key]) continue;
+        [seen addObject:key];
+        [objs addObject:[NSValue valueWithPointer:o]];
+        [deps addObject:@(0)];
+    }
+    GMLog(@"深度字段搜索：种子 %lu 个，目标 %s，最大深度 %d",
+          (unsigned long)objs.count, g_class_name ? g_class_name(target) : "?", maxDepth);
+
+    NSUInteger head = 0;
+    int visited = 0;
+    while (head < objs.count && visited < 300) {
+        Il2CppObject* o = (Il2CppObject*)[objs[head] pointerValue];
+        int d = [deps[head] intValue];
+        head++;
+        visited++;
+
+        Il2CppClass* k = g_object_class(o);
+        if (!k) continue;
+        void* iter = NULL;
+        Il2CppField* f = NULL;
+        int n = 0;
+        while ((f = g_class_get_fields(k, &iter)) && n++ < 200) {
+            uint32_t flags = g_field_flags ? g_field_flags(f) : 0;
+            if (flags & 0x0010u) continue;                    /* 静态字段不按实例读 */
+            const void* ft = g_field_type(f);
+            Il2CppClass* fk = ft ? g_class_from_type(ft) : NULL;
+            if (!fk) continue;
+
+            if (fk == target) {
+                void* val = NULL;
+                g_field_get(o, f, &val);
+                if (val) {
+                    GMLog(@"深度 %d：%s.%s 命中目标实例 %p", d,
+                          g_class_name ? g_class_name(k) : "?",
+                          g_field_name ? g_field_name(f) : "?", val);
+                    if (cachedN < 8) {
+                        cachedKey[cachedN] = target;
+                        cachedVal[cachedN] = (Il2CppObject*)val;
+                        cachedN++;
+                    }
+                    return (Il2CppObject*)val;
+                }
+                continue;
+            }
+            if (d >= maxDepth) continue;
+            if (g_is_valuetype && g_is_valuetype(fk)) continue;
+            const char* fkn = g_class_name ? g_class_name(fk) : NULL;
+            if (!fkn) continue;
+            if (!strstr(fkn, "Manager") && !strstr(fkn, "Database") &&
+                !strstr(fkn, "Backend") && !strstr(fkn, "System")) continue;
+
+            void* val = NULL;
+            g_field_get(o, f, &val);
+            if (!val) continue;
+            NSString* key = [NSString stringWithFormat:@"%p", val];
+            if ([seen containsObject:key]) continue;
+            [seen addObject:key];
+            [objs addObject:[NSValue valueWithPointer:val]];
+            [deps addObject:@(d + 1)];
+        }
+    }
+    GMLog(@"深度字段搜索结束：处理 %d 个对象，没有找到 %s 的实例",
+          visited, g_class_name ? g_class_name(target) : "?");
     return NULL;
 }
 
@@ -899,6 +1009,11 @@ static long long GMReadIntProp(NSString* prop) {
    本作的货币不在 BackendDatabase / BackendManager 的 get_ 属性上（实测两个类都没有），
    所以经常取不到；取不到就返回 nil，调用处不再打印对账行，避免误导。 */
 static NSString* GMSnapshotCurrencies(void) {
+    /* 一次取不到就永久放弃对账：本作货币确实不在这两个类的 get_ 属性上，
+       每次刷取都重试会白跑十几次类查找 + 对象图搜索。 */
+    static BOOL unusable = NO;
+    if (unusable) return nil;
+
     NSString* props[] = {@"get_HardCurrency", @"get_SoftCurrency",
                          @"get_Gold", @"get_Coin", @"get_Money", nil};
     NSMutableString* s = [NSMutableString string];
@@ -907,7 +1022,12 @@ static NSString* GMSnapshotCurrencies(void) {
         if (v == LLONG_MIN) continue;
         [s appendFormat:@"%@=%lld ", [props[i] substringFromIndex:4], v];
     }
-    return s.length ? s : nil;
+    if (s.length == 0) {
+        unusable = YES;
+        GMLog(@"货币不在 BackendDatabase/BackendManager 的 get_ 属性上，后续不再做余额对账");
+        return nil;
+    }
+    return s;
 }
 
 /* ---------------- 车辆：AddItem 刷不了，必须走购车/解锁 ----------------
